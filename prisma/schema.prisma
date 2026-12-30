@@ -154,3 +154,11 @@ model Creation {
   User         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
+// Preserve the existing Neon sample table and its data during schema sync.
+model PlayingWithNeon {
+  id    Int    @id @default(autoincrement())
+  name  String
+  value Float  @db.Real
+
+  @@map("playing_with_neon")
+}
