@@ -1,48 +1,88 @@
-import { stripe } from "../stripe";
+import crypto from "crypto";
 import config from "../config";
-import { UserService } from "./user";
+import { prisma } from "../prisma";
+
+function signatureMatches(expected, received) {
+  if (!received || !/^[a-f0-9]{64}$/i.test(received)) return false;
+  const a = Buffer.from(expected, "hex");
+  const b = Buffer.from(received, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 export const BillingService = {
-  async createCheckoutSession(userId, planId) {
-    const plan = config.stripe.plans[planId];
-    if (!plan) throw new Error("Invalid plan selected");
+  getPlan(planId) {
+    const plan = config.razorpay.plans[planId];
+    if (!plan) throw new Error("Invalid credit package");
+    return plan;
+  },
 
-    const session = await stripe.checkout.sessions.create({
-      payment_method_types: ["card"],
-      line_items: [
-        {
-          price_data: {
-            currency: "usd",
-            product_data: {
-              name: `${config.stripe.plans[planId].name}`,
-              description: `Purchase ${plan.credits} credits to perform AI generations.`,
-            },
-            unit_amount: plan.price,
-          },
-          quantity: 1,
-        },
-      ],
-      mode: "payment",
-      success_url: `${config.auth.url}/pricing?success=true`,
-      cancel_url: `${config.auth.url}/pricing?canceled=true`,
-      metadata: { userId, credits: plan.credits.toString() },
+  async createRazorpayOrder(userId, planId) {
+    const plan = this.getPlan(planId);
+    if (!config.razorpay.keyId || !config.razorpay.keySecret) {
+      throw new Error("Razorpay is not configured. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel.");
+    }
+    const response = await fetch("https://api.razorpay.com/v1/orders", {
+      method: "POST",
+      headers: {
+        Authorization: "Basic " + Buffer.from(config.razorpay.keyId + ":" + config.razorpay.keySecret).toString("base64"),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: plan.amount, currency: "INR", receipt: "credits_" + crypto.randomUUID(),
+        notes: { userId, planId, credits: String(plan.credits) },
+      }),
     });
+    const order = await response.json();
+    if (!response.ok) throw new Error(order.error?.description || "Could not create Razorpay order");
+    await prisma.payment.create({
+      data: { userId, planId, credits: plan.credits, amountPaise: plan.amount, method: "RAZORPAY", status: "PENDING", razorpayOrderId: order.id },
+    });
+    return order;
+  },
 
-    return session.url;
+  async verifyRazorpayPayment(userId, { razorpay_order_id, razorpay_payment_id, razorpay_signature }) {
+    const payment = await prisma.payment.findUnique({ where: { razorpayOrderId: razorpay_order_id } });
+    if (!payment || payment.userId !== userId) throw new Error("Payment order not found");
+    const expected = crypto.createHmac("sha256", config.razorpay.keySecret)
+      .update(razorpay_order_id + "|" + razorpay_payment_id).digest("hex");
+    if (!signatureMatches(expected, razorpay_signature)) throw new Error("Invalid payment signature");
+    await this.markPaid(razorpay_order_id, razorpay_payment_id);
+    return { success: true, credits: payment.credits };
+  },
+
+  async markPaid(orderId, paymentId) {
+    return prisma.$transaction(async (tx) => {
+      const result = await tx.payment.updateMany({
+        where: { razorpayOrderId: orderId, status: "PENDING" },
+        data: { status: "PAID", razorpayPaymentId: paymentId },
+      });
+      if (result.count === 1) {
+        const payment = await tx.payment.findUnique({ where: { razorpayOrderId: orderId } });
+        await tx.user.update({ where: { id: payment.userId }, data: { credits: { increment: payment.credits } } });
+      }
+      return { success: true, alreadyProcessed: result.count === 0 };
+    });
   },
 
   async handleWebhook(body, signature) {
-    const event = stripe.webhooks.constructEvent(body, signature, config.stripe.webhookSecret);
-    if (event.type === "checkout.session.completed") {
-      const session = event.data.object;
-      const userId = session.metadata.userId;
-      const credits = parseInt(session.metadata.credits || "0", 10);
-
-      if (userId && credits > 0) {
-        await UserService.addCredits(userId, credits);
-        return { success: true, userId, credits };
-      }
+    if (!config.razorpay.webhookSecret) throw new Error("Razorpay webhook secret is not configured");
+    const expected = crypto.createHmac("sha256", config.razorpay.webhookSecret).update(body).digest("hex");
+    if (!signatureMatches(expected, signature)) throw new Error("Invalid Razorpay webhook signature");
+    const event = JSON.parse(body);
+    if (event.event === "payment.captured") {
+      const entity = event.payload?.payment?.entity;
+      if (entity?.order_id && entity?.id) await this.markPaid(entity.order_id, entity.id);
     }
-    return { success: false };
-  }
+    return { received: true };
+  },
+
+  async createManualUpiRequest(userId, planId, utr) {
+    const plan = this.getPlan(planId);
+    const cleanUtr = String(utr || "").trim();
+    if (cleanUtr.length < 8 || cleanUtr.length > 40) throw new Error("Enter a valid UPI transaction reference / UTR");
+    return prisma.payment.create({
+      data: { userId, planId, credits: plan.credits, amountPaise: plan.amount, method: "UPI_MANUAL", status: "PENDING", utr: cleanUtr },
+      select: { id: true, status: true, credits: true },
+    });
+  },
 };
